@@ -242,13 +242,19 @@ foreach ($ln in 'Security', 'System', 'Microsoft-Windows-PowerShell/Operational'
     }
 }
 
-$AhcPath = "$env:windir\System32\inetsrv\config\applicationHost.config"
-$Ahc = $null
+$AhcPath     = "$env:windir\System32\inetsrv\config\applicationHost.config"
+$Ahc         = $null
 if (Test-Path $AhcPath) { try { $Ahc = [xml](Get-Content $AhcPath -Raw) } catch { } }
-$WebRoots = [System.Collections.Generic.List[string]]::new()
+$WebRoots    = [System.Collections.Generic.List[string]]::new()
 $WebRoots.Add('C:\inetpub\wwwroot')
+$IISLogRoots = [System.Collections.Generic.List[string]]::new()
+if ($IISLogPath) { $IISLogRoots.Add($IISLogPath) }
 if ($Ahc) {
+    $defLog = $Ahc.configuration.'system.applicationHost'.sites.siteDefaults.logFile.directory
+    if ($defLog) { $IISLogRoots.Add([Environment]::ExpandEnvironmentVariables($defLog)) }
     $siteRows = foreach ($s in $Ahc.configuration.'system.applicationHost'.sites.site) {
+        $siteLog = $s.logFile.directory
+        if ($siteLog) { $IISLogRoots.Add([Environment]::ExpandEnvironmentVariables($siteLog)) }
         foreach ($app in $s.application) {
             foreach ($v in $app.virtualDirectory) {
                 $pp = [Environment]::ExpandEnvironmentVariables($v.physicalPath)
@@ -268,7 +274,8 @@ if ($Ahc) {
     $poolRows | Format-Table -AutoSize | Out-Host
     Save $poolRows 'iis_apppools'
 }
-$WebRoots = @($WebRoots | Select-Object -Unique | Where-Object { $_ -and (Test-Path $_) })
+$WebRoots    = @($WebRoots    | Select-Object -Unique | Where-Object { $_ -and (Test-Path $_) })
+$IISLogRoots = @($IISLogRoots | Select-Object -Unique | Where-Object { $_ -and (Test-Path $_) })
 
 # ------------------------------------------------------------------------------------------
 # 1. IIS + HTTPERR logs
@@ -284,15 +291,17 @@ $ExpectedRegex = if ($ExpectedPaths.Count -gt 0) {
 } else { '(?!)' }
 
 $NemPat       = '(?i)(WinSxS|aspnet_webadmin|NEMESIIS|/\.\.\./|^/(\(X\([^)]*\)\)/)?:[\u201C\u201D\uFF02"],1\)|Shared[+\s]Sub[+\s]New|o_[a-z0-9]{6}\.txt|Request\.Headers\(["'']X-C["'']\)|WriteFile\([^)]*["''][oe]["'']\)|GetTempPath|KB2345|resp1a2b3\.aspx|nms_k7p\.aspx|poolGate)'
-$RdSafeAsset  = '(?i)(^/RDWeb/Pages/([a-z]{2,3}(-[a-z0-9]+)*/)?(login\.aspx|default\.ico|Site\.xsl|RDWAStrings\.xml|webfeed\.xsl)|\.(css|js|png|gif|ico|jpg|jpeg|svg|woff2?))$'
+$RdSafeAsset  = '(?i)(^/RDWeb/Pages/([a-z]{2,3}(-[a-z0-9]+)*/)?(login\.aspx|password\.aspx|default\.ico|Site\.xsl|RDWAStrings\.xml|webfeed\.xsl)$|^/RDWeb/webclient/.*\.(html?|json|js|css|png|gif|ico|jpe?g|svg|woff2?|wasm|txt|map)$|\.(css|js|png|gif|ico|jpe?g|svg|woff2?)$)'
 $RdObfuscated = '(?i)(%[0-9a-f]{2}|~\d|\.\.|/\./|\\|\./)'
 
 $iisRows       = [System.Collections.Generic.List[object]]::new()
 $rdWebActivity = [System.Collections.Generic.List[object]]::new()
 $shortInfo     = @{}
 $p206Info      = @{}
-$iisLogs       = Get-ChildItem $IISLogPath -Recurse -Filter 'u_ex*.log' -File -ErrorAction SilentlyContinue |
-                 Where-Object { $_.LastWriteTimeUtc -ge $StartUTC.AddDays(-1) }
+$iisLogs       = @(@(foreach ($lr in $IISLogRoots) {
+    Get-ChildItem $lr -Recurse -Filter 'u_ex*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -ge $StartUTC.AddDays(-1) }
+}) | Sort-Object FullName -Unique)
 
 Write-Host ("  Scanning {0} IIS W3C log file(s)..." -f @($iisLogs).Count) -ForegroundColor DarkGray
 foreach ($log in $iisLogs) {
@@ -560,7 +569,8 @@ foreach ($p in $procRows) {
     $t = FmtTime $p.TimeUTC
     if ($p.Parent -match '(?i)\\w3wp\.exe$') {
         if ($p.Image -match '(?i)\\(csc|vbc|cvtres)\.exe$') {
-            Flag 'HIGH' 'w3wp-Child' ("{0} w3wp compiled code: {1} {2}" -f $t, (Split-Path $p.Image -Leaf), (Short $p.CommandLine 120))
+            $cSev = if ($p.CommandLine -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Temp\\|\\Public\\') { 'HIGH' } else { 'LOW' }
+            Flag $cSev 'w3wp-Compile' ("{0} w3wp compiled code: {1} {2}" -f $t, (Split-Path $p.Image -Leaf), (Short $p.CommandLine 120))
         } else {
             Flag 'CRITICAL' 'w3wp-Child' ("{0} w3wp spawned {1}: {2}" -f $t, $p.Image, (Short $p.CommandLine 160))
         }
@@ -575,7 +585,8 @@ foreach ($p in $procRows) {
 
 # Live running processes matching NemesIIS ransomware / tunnel / miner / potato IOCs
 $liveSusp = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    "$($_.Name) $($_.ExecutablePath) $($_.CommandLine)" -match '(?i)(msbuild|csc\.exe|cvtres\.exe|cloudflared|xmrig|tdagent|poolGate|DeviceHealth|potato)'
+    ("$($_.Name) $($_.ExecutablePath) $($_.CommandLine)" -match '(?i)(msbuild|cloudflared|xmrig|tdagent|poolGate|DeviceHealth|potato)') -or
+    (("$($_.Name)" -match '(?i)^(csc|vbc|cvtres)\.exe$') -and ("$($_.CommandLine)" -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Public\\'))
 } | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine)
 Save $liveSusp 'live_suspicious_processes'
 foreach ($lp in $liveSusp) {
@@ -910,10 +921,13 @@ Get-ChildItem 'C:\Users' -Directory -Force -ErrorAction SilentlyContinue | ForEa
     $scan.Add(@{ Path = (Join-Path $_.FullName 'AppData\Local\Temp'); All = $false; Tag = 'UserTemp' })
     $scan.Add(@{ Path = (Join-Path $_.FullName 'Downloads'); All = $false; Tag = 'Downloads' })
 }
+Get-ChildItem "$env:windir\ServiceProfiles" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    $scan.Add(@{ Path = (Join-Path $_.FullName 'AppData\Local\Temp'); All = $false; Tag = 'ServiceTemp' })
+}
 
-# Explicit Dec 12 ransomware-wave & bare o/e temp-file checks (any date)
+# Explicit Dec 12 ransomware-wave & bare o/e temp-file checks (any date, including AppPool & ServiceProfiles)
 $tempCheckDirs = @([IO.Path]::GetTempPath().TrimEnd('\'), "$env:windir\Temp") +
-                 @(Get-ChildItem 'C:\Users\*\AppData\Local\Temp' -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) |
+                 @(Get-ChildItem 'C:\Users\*\AppData\Local\Temp', "$env:windir\ServiceProfiles\*\AppData\Local\Temp" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) |
                  Select-Object -Unique
 foreach ($td in $tempCheckDirs) {
     foreach ($bare in 'o', 'e') {
@@ -1040,10 +1054,12 @@ $shellHits = $webFiles | Select-String -Pattern 'Process\.Start|ProcessStartInfo
 Save $shellHits 'webroot_shell_pattern_hits'
 foreach ($h in $shellHits) { Flag 'HIGH' 'WebShell-Pattern' ("{0}:{1} {2}" -f $h.Path, $h.LineNumber, (Short $h.Line 120)) }
 
-$mk = @($webFiles | Where-Object { $_.Name -ieq 'web.config' }) + @(Get-Item "$env:windir\Microsoft.NET\Framework*\v4.0.30319\Config\web.config" -ErrorAction SilentlyContinue)
-$mkHits = @($mk | Select-String -Pattern '<machineKey[^>]*validationKey\s*=\s*"[0-9A-Fa-f]{16,}' -ErrorAction SilentlyContinue | Select-Object Path, LineNumber)
+$mk = @($webFiles | Where-Object { $_.Name -ieq 'web.config' }) +
+      @(Get-Item "$env:windir\Microsoft.NET\Framework*\v*\Config\web.config", "$env:windir\Microsoft.NET\Framework*\v*\Config\machine.config" -ErrorAction SilentlyContinue) |
+      Sort-Object FullName -Unique
+$mkHits = @($mk | Select-String -Pattern '<machineKey\b[^>]*(validationKey|decryptionKey)\s*=\s*"[0-9A-Fa-f]{16,}' -ErrorAction SilentlyContinue | Select-Object Path, LineNumber)
 Save $mkHits 'explicit_machinekeys'
-foreach ($h in $mkHits) { Flag 'INFO' 'MachineKey' ("Explicit static machineKey in {0} - clearing AutoGenKeyV4 will NOT rotate it; rotate directly in web.config" -f $h.Path) }
+foreach ($h in $mkHits) { Flag 'INFO' 'MachineKey' ("Explicit static machineKey in {0} - clearing AutoGenKeyV4 will NOT rotate it; rotate directly in config" -f $h.Path) }
 
 $autoKeyRows = [System.Collections.Generic.List[object]]::new()
 $zPtr = [IntPtr]::Zero

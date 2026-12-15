@@ -126,15 +126,21 @@ function Test-DotNet35Patched {
 
 Write-Host "`n=== IIS Security Triage: $env:COMPUTERNAME (Lookback: ${LookbackHours}h) ===" -ForegroundColor Cyan
 
-# Discover IIS virtual directories from applicationHost.config (captures nested apps like RDWeb)
-$AhcPath  = "$env:windir\System32\inetsrv\config\applicationHost.config"
-$WebRoots = [System.Collections.Generic.List[string]]::new()
+# Discover IIS virtual directories and custom W3C log folders from applicationHost.config
+$AhcPath     = "$env:windir\System32\inetsrv\config\applicationHost.config"
+$WebRoots    = [System.Collections.Generic.List[string]]::new()
 $WebRoots.Add('C:\inetpub\wwwroot')
+$IISLogRoots = [System.Collections.Generic.List[string]]::new()
+if ($IISLogPath) { $IISLogRoots.Add($IISLogPath) }
 $hasRdWeb = $false
 if (Test-Path $AhcPath) {
     try {
         $ahc = [xml](Get-Content $AhcPath -Raw)
+        $defLog = $ahc.configuration.'system.applicationHost'.sites.siteDefaults.logFile.directory
+        if ($defLog) { $IISLogRoots.Add([Environment]::ExpandEnvironmentVariables($defLog)) }
         foreach ($s in $ahc.configuration.'system.applicationHost'.sites.site) {
+            $siteLog = $s.logFile.directory
+            if ($siteLog) { $IISLogRoots.Add([Environment]::ExpandEnvironmentVariables($siteLog)) }
             foreach ($app in $s.application) {
                 if ($app.path -match '(?i)^/RDWeb($|/)') { $hasRdWeb = $true }
                 foreach ($v in $app.virtualDirectory) {
@@ -145,7 +151,8 @@ if (Test-Path $AhcPath) {
         }
     } catch { }
 }
-$WebRoots = @($WebRoots | Select-Object -Unique | Where-Object { Test-Path $_ })
+$WebRoots    = @($WebRoots    | Select-Object -Unique | Where-Object { Test-Path $_ })
+$IISLogRoots = @($IISLogRoots | Select-Object -Unique | Where-Object { $_ -and (Test-Path $_) })
 
 # -------------------------------------------------------------------------
 # 1. Patch State: NemesIIS, IIS2Bleed, and CVE-2026-105519
@@ -212,16 +219,16 @@ $iis2Floor = switch ($build) {
 }
 $iis2KBs      = @('KB5134635','KB5134633','KB5133464','KB5134640','KB5134642','KB5135566','KB5135564','KB5135659')
 $iis2KbRegex  = $iis2KBs -join '|'
-$iis2Staged   = $PendingReboot -and ([bool]($wuPostBoot | Where-Object { $_ -match $iis2KbRegex }) -or [bool]($installedKBs | Where-Object { $_ -in $iis2KBs }))
 $cuStaged     = $PendingReboot -and [bool]($wuPostBoot | Where-Object { $_ -match 'Cumulative Update' })
-$iis2Active   = ($null -ne $iis2Floor) -and ($ubr -ge $iis2Floor) -and (-not $iis2Staged)
+$iis2Active   = ($null -ne $iis2Floor) -and ($ubr -ge $iis2Floor)
+$iis2Staged   = ($null -ne $iis2Floor) -and ($ubr -lt $iis2Floor) -and $PendingReboot -and ([bool]($wuPostBoot | Where-Object { $_ -match $iis2KbRegex }) -or [bool]($installedKBs | Where-Object { $_ -in $iis2KBs }) -or $cuStaged)
 
 if ($null -eq $iis2Floor) {
     Write-Host "[UNVERIFIED]     IIS2Bleed       (OS build $osBuild not mapped - treat as potentially vulnerable and verify in MSRC)" -ForegroundColor Yellow
     Add-Finding "MEDIUM" "IIS2Bleed-Patch" "OS build $osBuild is not in the script's fixed-UBR table; verify status in MSRC."
 } elseif ($iis2Active) {
     Write-Host "[PATCHED]        IIS2Bleed       (OS Build: $osBuild, floor: $build.$iis2Floor)" -ForegroundColor Green
-} elseif ($iis2Staged -or ($ubr -lt $iis2Floor -and $cuStaged)) {
+} elseif ($iis2Staged) {
     Write-Host "[REBOOT REQ]     IIS2Bleed       (OS CU staged; reboot and re-verify UBR >= $iis2Floor | Running: $osBuild)" -ForegroundColor Yellow
     Add-Finding "HIGH" "PendingReboot" "IIS2Bleed OS update staged; reboot pending (running $osBuild)."
 } else {
@@ -229,7 +236,7 @@ if ($null -eq $iis2Floor) {
     Add-Finding "HIGH" "IIS2Bleed-Patch" "OS build $osBuild below IIS2Bleed fixed UBR $iis2Floor."
 }
 
-# CVE-2026-105519 (Dec 10 2026 OOB update - verified MSRC UBR floors; unmapped builds stay UNVERIFIED)
+# CVE-2026-105519 (Dec 10 2026 OOB update - verified MSRC UBR floors; unmapped builds such as 26100 stay UNVERIFIED)
 $c105Floor = switch ($build) {
     20348 { 6019 }   # Server 2022 (KB5143584)
     19045 { 7943 }   # Windows 10 22H2 (KB5143583)
@@ -238,17 +245,17 @@ $c105Floor = switch ($build) {
     14393 { 9784 }   # Server 2016 / Win10 1607 (KB5143581)
     default { $null }
 }
-$c105KBs     = @('KB5143584', 'KB5143583', 'KB5143582', 'KB5143581', 'KB5143579')
+$c105KBs     = @('KB5143584', 'KB5143583', 'KB5143582', 'KB5143581', 'KB5143580', 'KB5143579')
 $c105KbRegex = $c105KBs -join '|'
-$c105Staged  = $PendingReboot -and ([bool]($wuPostBoot | Where-Object { $_ -match $c105KbRegex }) -or [bool]($installedKBs | Where-Object { $_ -in $c105KBs }))
-$c105Active  = ($null -ne $c105Floor) -and ($ubr -ge $c105Floor) -and (-not $c105Staged)
+$c105Active  = ($null -ne $c105Floor) -and ($ubr -ge $c105Floor)
+$c105Staged  = ($null -ne $c105Floor) -and ($ubr -lt $c105Floor) -and $PendingReboot -and ([bool]($wuPostBoot | Where-Object { $_ -match $c105KbRegex }) -or [bool]($installedKBs | Where-Object { $_ -in $c105KBs }) -or $cuStaged)
 
 if ($null -eq $c105Floor) {
     Write-Host "[UNVERIFIED]     CVE-2026-105519 (OS build $osBuild not mapped - verify Dec 10 OOB KB in MSRC)" -ForegroundColor Yellow
     if ($hasRdWeb) { Add-Finding "MEDIUM" "CVE-2026-105519" "RD Web detected on unmapped OS build $osBuild; verify CVE-2026-105519 patch in MSRC." }
 } elseif ($c105Active) {
     Write-Host "[PATCHED]        CVE-2026-105519 (OS Build: $osBuild, floor: $build.$c105Floor)" -ForegroundColor Green
-} elseif ($c105Staged -or ($ubr -lt $c105Floor -and $cuStaged)) {
+} elseif ($c105Staged) {
     Write-Host "[REBOOT REQ]     CVE-2026-105519 (OOB update staged; reboot and re-verify UBR >= $c105Floor | Running: $osBuild)" -ForegroundColor Yellow
     Add-Finding "HIGH" "PendingReboot" "CVE-2026-105519 update staged; reboot pending (running $osBuild)."
 } else {
@@ -262,7 +269,10 @@ Write-Host ("[INFO]           Last Reboot: {0}  |  GlobalPendingReboot={1}  |  R
 # -------------------------------------------------------------------------
 # 2. Filesystem Artifacts, Ransomware Staging, Web Scripts & *.compiled Markers
 # -------------------------------------------------------------------------
-$tempScanDirs = @("$env:windir\Temp", [IO.Path]::GetTempPath().TrimEnd('\')) | Select-Object -Unique
+$tempScanDirs = @(
+    "$env:windir\Temp",
+    [IO.Path]::GetTempPath().TrimEnd('\')
+) + @(Get-ChildItem 'C:\Users\*\AppData\Local\Temp', "$env:windir\ServiceProfiles\*\AppData\Local\Temp" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) | Select-Object -Unique
 foreach ($td in $tempScanDirs) {
     Get-ChildItem -Path $td -File -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '(?i)^(o|e|o_[A-Za-z0-9]{6}\.txt|gp\.exe|godpotato.*\.exe)$|xmrig|cloudflared|tdagent|\.(sorry|tmpab)$' } |
@@ -311,7 +321,8 @@ foreach ($root in $WebRoots) {
 # -------------------------------------------------------------------------
 # 3. Process Creation (Security 4688 & Sysmon 1)
 # -------------------------------------------------------------------------
-$ReconBins     = '(?i)\\(whoami|hostname|ipconfig|net|net1|nltest|systeminfo|quser|qwinsta|tasklist|nslookup|arp|route|certutil|bitsadmin|curl|vbc|csc|cvtres|msbuild|cmd|powershell|pwsh|sqlps|cloudflared|xmrig|tdagent|.*potato.*)\.exe$'
+$ReconBins     = '(?i)\\(whoami|hostname|ipconfig|net|net1|nltest|systeminfo|quser|qwinsta|tasklist|nslookup|arp|route|certutil|bitsadmin|curl|msbuild|cmd|powershell|pwsh|sqlps|cloudflared|xmrig|tdagent|.*potato.*)\.exe$'
+$CompilerBins  = '(?i)\\(vbc|csc|cvtres)\.exe$'
 $IISIdentities = '(?i)^(IIS APPPOOL\\|NT AUTHORITY\\IUSR|NT AUTHORITY\\NETWORK SERVICE)'
 $ReconCmdRegex = '(?i)(\bwhoami\b|\bnet1?\s+(user|localgroup|group|view|share)|\bnltest\b|\bsysteminfo\b|\bcertutil\b.*-urlcache|-NoProf\s+-NonInterac|PAAjACAAVgBhAGwAaQBkAGEAdABlACAAYwBsAHUAcwB0AGUAcgAg|NEMESIIS-CMD-(BEGIN|END)|FromBase64String|DownloadString|Invoke-Expression|\biex\b|DeviceHealth|poolGate|xmrig|cloudflared|tdagent)'
 
@@ -333,6 +344,8 @@ foreach ($src in @(
             Add-Finding $sev "$($src.Label)-ReconCmd" "[$ts] User: $user | Parent: $parent | Child: $child | Cmd: $cmd"
         } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $ReconBins) {
             Add-Finding "HIGH" "$($src.Label)-IISChild" "[$ts] User: $user | Parent: $parent | Child: $child | Cmd: $cmd"
+        } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $CompilerBins) {
+            Add-Finding "LOW" "$($src.Label)-IISCompile" "[$ts] Normal ASP.NET compile candidate (review if unexpected): $child | Cmd: $cmd"
         }
     }
 }
@@ -368,13 +381,15 @@ foreach ($ev in $sbEvents) {
 # -------------------------------------------------------------------------
 $WebshellQueryRegex = '(?i)(whoami|ipconfig|net(\+|%20)user|nltest|systeminfo|certutil|powershell|cmd\.exe|/bin/sh|eval\(|base64_decode)'
 $NemesIISSig        = '(?i)(WinSxS/[^/]*aspnet_webadmin|Shared[+\s]Sub[+\s]New|^/(\(X\([^)]*\)\)/)?:[\u201C\u201D\uFF02"],1\)|Request\.Headers\(["'']X-C["'']\)|WriteFile\([^)]*["''][oe]["'']\)|GetTempPath|KB2345|resp1a2b3\.aspx|nms_k7p\.aspx|poolGate)'
-$RdSafeAsset        = '(?i)(^/RDWeb/Pages/([a-z]{2,3}(-[a-z0-9]+)*/)?(login\.aspx|default\.ico|Site\.xsl|RDWAStrings\.xml|webfeed\.xsl)|\.(css|js|png|gif|ico|jpg|jpeg|svg|woff2?))$'
+$RdSafeAsset        = '(?i)(^/RDWeb/Pages/([a-z]{2,3}(-[a-z0-9]+)*/)?(login\.aspx|password\.aspx|default\.ico|Site\.xsl|RDWAStrings\.xml|webfeed\.xsl)$|^/RDWeb/webclient/.*\.(html?|json|js|css|png|gif|ico|jpe?g|svg|woff2?|wasm|txt|map)$|\.(css|js|png|gif|ico|jpe?g|svg|woff2?)$)'
 $RdObfuscated       = '(?i)(%[0-9a-f]{2}|~\d|\.\.|/\./|\\|\./)'
 
-if (Test-Path $IISLogPath) {
+if ($IISLogRoots.Count -gt 0) {
     if ($FlushIISLogs) { netsh http flush logbuffer | Out-Null }
-    $LogFiles = Get-ChildItem -Path $IISLogPath -Recurse -Filter "u_ex*.log" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTimeUtc -ge $CutoffUTC.AddDays(-1) }
+    $LogFiles = @(@(foreach ($lr in $IISLogRoots) {
+        Get-ChildItem -Path $lr -Recurse -Filter "u_ex*.log" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -ge $CutoffUTC.AddDays(-1) }
+    }) | Sort-Object FullName -Unique)
 
     foreach ($log in $LogFiles) {
         $shortInfo     = @{}
