@@ -414,8 +414,6 @@ $SelfMarker     = 'NEMESIIS-TRIAGE-SELF-EXCLUDE'
 $SelfNames      = '(?i)(NemesIIS-IIS2Bleed-Triage|Post-Compromise-Sweep)\.ps1$'
 $ExcludedSidSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($sid in @($ExcludeUserSID | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) { [void]$ExcludedSidSet.Add($sid.Trim()) }
-$HuntingCmdRe   = '(?i)\b(Get-WinEvent|Select-String|Get-ChildItem|Get-ItemProperty)\b'
-$OffensiveCmdRe = '(?i)\b(Invoke-Expression|iex|DownloadString|DownloadFile|Add-MpPreference|Set-MpPreference|New-LocalUser|Add-LocalGroupMember|vssadmin|ntdsutil|comsvcs|MiniDump|procdump|sekurlsa|mimikatz|certutil\s+.*-urlcache)\b'
 
 $sbEvents   = @(Get-SafeWinEvent -LogName 'Microsoft-Windows-PowerShell/Operational' -Id 4104 -StartTime $Cutoff)
 $selfIds    = @{}
@@ -434,9 +432,8 @@ foreach ($ev in $sbEvents) {
     if ($block -match $ReconCmdRegex) {
         $evSid = [string]$ev.UserId
         $isExcludedSid = $evSid -and $ExcludedSidSet.Contains($evSid)
-        $isHuntingQuery = ($block -match $HuntingCmdRe) -and ($block -notmatch $OffensiveCmdRe)
-        $sev = if ($isExcludedSid) { "INFO" } elseif ($isHuntingQuery) { "LOW" } else { "HIGH" }
-        $tag = if ($isExcludedSid) { " [excluded SID]" } elseif ($isHuntingQuery) { " [hunting query]" } else { "" }
+        $sev = if ($isExcludedSid) { "INFO" } else { "HIGH" }
+        $tag = if ($isExcludedSid) { " [excluded SID]" } else { "" }
         $snippet = ($block -replace '\s+', ' ')
         if ($snippet.Length -gt 180) { $snippet = $snippet.Substring(0, 180) + "..." }
         Add-Finding $sev "PS-ScriptBlock" ("[{0}] UserSID: {1}{2} | {3}" -f (FmtTime $ev.TimeCreated), $evSid, $tag, $snippet)

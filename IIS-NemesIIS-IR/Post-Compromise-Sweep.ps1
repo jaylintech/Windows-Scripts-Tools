@@ -101,7 +101,6 @@ $StartLocal = $StartUTC.ToLocalTime()
 $EndLocal   = $EndUTC.ToLocalTime()
 $TzOffset   = [TimeZoneInfo]::Local.GetUtcOffset((Get-Date))
 $TzLabel    = '{0}{1:hh\:mm}' -f $(if ($TzOffset -lt [TimeSpan]::Zero) { '-' } else { '+' }), $TzOffset
-$MeSid      = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $SelfMarker = 'NEMESIIS-TRIAGE-SELF-EXCLUDE'
 $SelfNames  = '(?i)(Invoke-NemesIISTriage|NemesIIS-IIS2Bleed-Triage|Post-Compromise-Sweep)\.ps1$'
 
@@ -580,12 +579,12 @@ Section "3. PROCESS CREATION (4688 / SYSMON 1) & LIVE PROCESSES"
 $procRows = [System.Collections.Generic.List[object]]::new()
 foreach ($e in (Get-Ev @{ LogName = 'Security'; Id = 4688 })) {
     $d = EvData $e
-    $procRows.Add([pscustomobject]@{ TimeUTC = $e.TimeCreated.ToUniversalTime(); Source = '4688'; User = "$($d['SubjectDomainName'])\$($d['SubjectUserName'])"; Parent = $d['ParentProcessName']; Image = $d['NewProcessName']; CommandLine = $d['CommandLine'] })
+    $procRows.Add([pscustomobject]@{ TimeUTC = $e.TimeCreated.ToUniversalTime(); Source = '4688'; UserSid = "$($d['SubjectUserSid'])"; User = "$($d['SubjectDomainName'])\$($d['SubjectUserName'])"; Parent = $d['ParentProcessName']; Image = $d['NewProcessName']; CommandLine = $d['CommandLine'] })
 }
 if ($Sysmon) {
     foreach ($e in (Get-Ev @{ LogName = 'Microsoft-Windows-Sysmon/Operational'; Id = 1 })) {
         $d = EvData $e
-        $procRows.Add([pscustomobject]@{ TimeUTC = $e.TimeCreated.ToUniversalTime(); Source = 'Sysmon1'; User = $d['User']; Parent = $d['ParentImage']; Image = $d['Image']; CommandLine = $d['CommandLine'] })
+        $procRows.Add([pscustomobject]@{ TimeUTC = $e.TimeCreated.ToUniversalTime(); Source = 'Sysmon1'; UserSid = ''; User = $d['User']; Parent = $d['ParentImage']; Image = $d['Image']; CommandLine = $d['CommandLine'] })
     }
 }
 Save $procRows 'process_creation'
@@ -601,9 +600,9 @@ foreach ($p in $procRows) {
     } elseif ($p.User -match '(?i)^(IIS APPPOOL\\|NT AUTHORITY\\IUSR)') {
         Flag 'CRITICAL' 'AppPool-Exec' ("{0} {1} ran {2}: {3}" -f $t, $p.User, $p.Image, (Short $p.CommandLine 160))
     } elseif ($p.CommandLine -match $ReconCmd) {
-        $isMe = ($p.User -match ("(^|\\)" + [regex]::Escape($env:USERNAME) + "$"))
-        $sev  = if ($isMe) { 'INFO' } else { 'HIGH' }
-        Flag $sev 'Recon-Cmd' ("{0} {1}{2}: {3}" -f $t, $p.User, $(if ($isMe) { ' [current user]' } else { '' }), (Short $p.CommandLine 160))
+        $isExcl = $p.UserSid -and $ExcludedSidSet.Contains($p.UserSid)
+        $sev    = if ($isExcl) { 'INFO' } else { 'HIGH' }
+        Flag $sev 'Recon-Cmd' ("{0} {1}{2}: {3}" -f $t, $p.User, $(if ($isExcl) { ' [excluded SID]' } else { '' }), (Short $p.CommandLine 160))
     }
 }
 
@@ -1177,14 +1176,10 @@ $sb = @(foreach ($ev in $sbRaw) {
     [pscustomobject]@{ TimeUTC = $ev.TimeCreated.ToUniversalTime(); UserSid = "$($ev.UserId)"; User = (SidName $ev.UserId); ScriptPath = $ev.Properties[4].Value; Text = (Short ([string]$ev.Properties[2].Value) 1000) }
 })
 Save $sb 'ps_scriptblocks_4104'
-$HuntingCmdRe   = '(?i)\b(Get-WinEvent|Select-String|Get-ChildItem|Get-ItemProperty)\b'
-$OffensiveCmdRe = '(?i)\b(Invoke-Expression|iex|DownloadString|DownloadFile|Add-MpPreference|Set-MpPreference|New-LocalUser|Add-LocalGroupMember|vssadmin|ntdsutil|comsvcs|MiniDump|procdump|sekurlsa|mimikatz|certutil\s+.*-urlcache)\b'
 foreach ($b in ($sb | Where-Object { $_.Text -match $ReconCmd })) {
-    $isMe           = ($b.UserSid -eq $MeSid)
-    $isExcludedSid  = $b.UserSid -and $ExcludedSidSet.Contains($b.UserSid)
-    $isHuntingQuery = ($b.Text -match $HuntingCmdRe) -and ($b.Text -notmatch $OffensiveCmdRe)
-    $sev = if ($isMe -or $isExcludedSid) { 'INFO' } elseif ($isHuntingQuery) { 'LOW' } else { 'HIGH' }
-    $tag = if ($isMe) { ' [current user]' } elseif ($isExcludedSid) { ' [excluded SID]' } elseif ($isHuntingQuery) { ' [hunting query]' } else { '' }
+    $isExcludedSid = $b.UserSid -and $ExcludedSidSet.Contains($b.UserSid)
+    $sev = if ($isExcludedSid) { 'INFO' } else { 'HIGH' }
+    $tag = if ($isExcludedSid) { ' [excluded SID]' } else { '' }
     Flag $sev 'PS-ScriptBlock' ("{0} {1}{2}: {3}" -f (FmtTime $b.TimeUTC), $b.User, $tag, (Short $b.Text 140))
 }
 
