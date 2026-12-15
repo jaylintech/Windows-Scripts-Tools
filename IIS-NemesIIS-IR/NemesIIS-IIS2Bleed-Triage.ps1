@@ -135,6 +135,25 @@ function Test-DotNet35Patched {
     return @{ Present = $true; Patched = (Test-DotNetVersionPatched -Ver $fv.Ver -Floor35 $FloorRevision); Version = $fv.Raw }
 }
 
+$script:RdWebWinSxSHashes = $null
+function Test-RdWebMatchesWinSxS {
+    param([string]$FilePath)
+    if ($FilePath -notmatch '(?i)^[A-Z]:\\Windows\\Web\\RDWeb\\') { return $false }
+    try {
+        $owner = (Get-Acl -LiteralPath $FilePath -ErrorAction Stop).Owner
+        if ($owner -ne 'NT SERVICE\TrustedInstaller') { return $false }
+        if ($null -eq $script:RdWebWinSxSHashes) {
+            $script:RdWebWinSxSHashes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            Get-ChildItem -Path "$env:windir\WinSxS\*tsportalwebpart*" -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+                if ($h) { [void]$script:RdWebWinSxSHashes.Add($h) }
+            }
+        }
+        $fileHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash
+        return ($fileHash -and $script:RdWebWinSxSHashes.Contains($fileHash))
+    } catch { return $false }
+}
+
 Write-Host "`n=== IIS Security Triage: $env:COMPUTERNAME (Lookback: ${LookbackHours}h) ===" -ForegroundColor Cyan
 
 # Discover IIS virtual directories and custom W3C log folders from applicationHost.config
@@ -341,9 +360,14 @@ foreach ($root in $WebRoots) {
             }
         } elseif (($webExts -contains $_.Extension.ToLower()) -and ($_.LastWriteTimeUtc -ge $CutoffUTC)) {
             if ($seenWeb.Add($_.FullName)) {
-                $sev = if ($_.CreationTimeUtc -ge $CutoffUTC) { "HIGH" } else { "MEDIUM" }
                 $act = if ($_.CreationTimeUtc -ge $CutoffUTC) { "NEW" } else { "Modified" }
-                Add-Finding $sev "WebShell-Check" ("{0} script: {1} ({2})" -f $act, $_.FullName, (FmtTime $_.LastWriteTimeUtc))
+                if (Test-RdWebMatchesWinSxS $_.FullName) {
+                    Add-Finding "INFO" "WebShell-Check" ("{0} RDWeb script [WinSxS + TrustedInstaller verified]: {1} ({2})" -f $act, $_.FullName, (FmtTime $_.LastWriteTimeUtc))
+                } else {
+                    $sev = if ($_.CreationTimeUtc -ge $CutoffUTC) { "HIGH" } else { "MEDIUM" }
+                    $rdNote = if ($_.FullName -match '(?i)^[A-Z]:\\Windows\\Web\\RDWeb\\') { " [NO WinSxS/TrustedInstaller match]" } else { "" }
+                    Add-Finding $sev "WebShell-Check" ("{0} script{1}: {2} ({3})" -f $act, $rdNote, $_.FullName, (FmtTime $_.LastWriteTimeUtc))
+                }
             }
         }
     }

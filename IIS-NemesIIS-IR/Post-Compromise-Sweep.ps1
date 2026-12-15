@@ -196,6 +196,24 @@ function Get-FilesSafe {
         } catch { }
     }
 }
+$script:RdWebWinSxSHashes = $null
+function Test-RdWebMatchesWinSxS {
+    param([string]$FilePath)
+    if ($FilePath -notmatch '(?i)^[A-Z]:\\Windows\\Web\\RDWeb\\') { return $false }
+    try {
+        $owner = (Get-Acl -LiteralPath $FilePath -ErrorAction Stop).Owner
+        if ($owner -ne 'NT SERVICE\TrustedInstaller') { return $false }
+        if ($null -eq $script:RdWebWinSxSHashes) {
+            $script:RdWebWinSxSHashes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            Get-ChildItem -Path "$env:windir\WinSxS\*tsportalwebpart*" -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+                if ($h) { [void]$script:RdWebWinSxSHashes.Add($h) }
+            }
+        }
+        $fileHash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop).Hash
+        return ($fileHash -and $script:RdWebWinSxSHashes.Contains($fileHash))
+    } catch { return $false }
+}
 function Short {
     param([string]$s, [int]$n = 200)
     if (-not $s) { return '' }
@@ -981,8 +999,17 @@ foreach ($f in $fileRows) {
     }
     switch ($f.Tag) {
         'WebRoot' {
-            if ($WebExt -contains $ext -and $f.CreatedUTC -ge $StartUTC) { Flag 'CRITICAL' 'WebRoot-Script' ("{0} NEW {1}" -f $when, $f.Path) }
-            elseif ($WebExt -contains $ext) { Flag 'MEDIUM' 'WebRoot-Modified' ("{0} modified {1} (verify against patch time)" -f (FmtTime $f.ModifiedUTC), $f.Path) }
+            if ($WebExt -contains $ext) {
+                if (Test-RdWebMatchesWinSxS $f.Path) {
+                    Flag 'INFO' 'WebRoot-Patched' ("{0} RDWeb file [WinSxS + TrustedInstaller verified]: {1}" -f (FmtTime $f.ModifiedUTC), $f.Path)
+                } elseif ($f.CreatedUTC -ge $StartUTC) {
+                    $rdNote = if ($f.Path -match '(?i)^[A-Z]:\\Windows\\Web\\RDWeb\\') { ' [NO WinSxS/TrustedInstaller match]' } else { '' }
+                    Flag 'CRITICAL' 'WebRoot-Script' ("{0} NEW{1} {2}" -f $when, $rdNote, $f.Path)
+                } else {
+                    $rdNote = if ($f.Path -match '(?i)^[A-Z]:\\Windows\\Web\\RDWeb\\') { ' [NO WinSxS/TrustedInstaller match]' } else { '' }
+                    Flag 'MEDIUM' 'WebRoot-Modified' ("{0} modified{1} {2} (verify against patch time)" -f (FmtTime $f.ModifiedUTC), $rdNote, $f.Path)
+                }
+            }
             elseif ($ext -eq '.config') { Flag 'HIGH' 'WebRoot-Config' ("{0} {1}" -f $when, $f.Path) }
             elseif ($ext -in '.dll', '.exe' -and $f.Signature -ne 'Valid') { Flag 'HIGH' 'WebRoot-Binary' ("{0} {1} ({2})" -f $when, $f.Path, $f.Signature) }
         }
