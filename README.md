@@ -8,6 +8,7 @@ This repository consolidates standalone troubleshooting utilities alongside deep
 
 | Tool | What it does | Admin required |
 |---|---|---|
+| [IIS-NemesIIS-IR/Invoke-NemesIISTriage.ps1](IIS-NemesIIS-IR/) | Read-only triage and post-rotation verifier for NemesIIS (`CVE-2026-142748`), IIS2Bleed (`CVE-2026-145705`), and `CVE-2026-105519`: checks `System.Web.dll` patch baselines, `AutoGenKeyV4` Win32 `LastWriteTime` + static `web.config` `<machineKey>` tags, column-shift-safe W3C IIS log parsing, BAM `S-1-5-82-*` execution, and ransomware delta sweeps. | Recommended (Admin for registry, W3C logs, BAM, and Event Logs) |
 | [M365-EntraID-IR/Invoke-M365IdentityPersistenceAudit.ps1](M365-EntraID-IR/) | Read-only Cloud Identity IR auditor for Entra ID refresh token revocation gaps, newly added MFA methods/devices, risky OAuth consent grants (`offline_access` + mail/directory scopes), hidden Exchange Online inbox rules/forwarding/delegates, and cloud sign-in vs. Windows PRT correlation. | Graph read-only scopes (EXO optional; local Admin optional for endpoint EVTX) |
 | [ActiveDirectory-GPO/Test-ADTrustAndIdentityState.ps1](ActiveDirectory-GPO/) | Deep-dive PowerShell diagnostic for AD machine trust (`nltest` + LSA `$MACHINE.ACC\CupdTime` vs. AD `pwdLastSet`), `SYSTEM` (`0x3e7`) Kerberos ticket/encryption state, Credential Manager/LSASS session overrides, and DC TCP/UDP/RootDSE latency. | Recommended (`SYSTEM` or Admin for LSA secret & `0x3e7` cache) |
 | [Fix-QuickBooks](Fix-QuickBooks/) | Terminates hung QuickBooks Online Desktop processes, clears corrupted Electron state (`config.json`) and Chromium/GPU cache directories under `%APPDATA%`, and relaunches the latest binary from `%LOCALAPPDATA%` with `--disable-gpu-shader-disk-cache`. | No — touches only `%APPDATA%` and `%LOCALAPPDATA%` |
@@ -29,6 +30,7 @@ git clone https://github.com/jaylintech/Windows-Scripts-Tools.git
 
 ## Notes
 
+- **IIS-NemesIIS-IR (`Invoke-NemesIISTriage.ps1`)** reads IIS W3C logs with dynamic `#Fields:` column-shift handling (`$extra = $cols.Count - $fields.Count`), inspects `AutoGenKeyV4` Win32 `LastWriteTime` via `RegQueryInfoKey`, detects static `web.config` `<machineKey>` definitions without printing secret material, and runs read-only post-rotation delta checks.
 - **M365-EntraID-IR (`Invoke-M365IdentityPersistenceAudit.ps1`)** uses raw Microsoft Graph REST calls (`Invoke-MgGraphRequest`) for version-independent auditing, degrades gracefully when Exchange Online or Entra ID P1/P2 sign-in logs are unavailable, and never mutates tenant state.
 - **ActiveDirectory-GPO (`Test-ADTrustAndIdentityState.ps1`)** uses `SeBackupPrivilege` and `REG_OPTION_BACKUP_RESTORE` to read `HKLM:\SECURITY\Policy\Secrets\$MACHINE.ACC\CupdTime` without mutating registry DACLs.
 - **Fix-QuickBooks (`Fix-QuickBooks.cmd`)** can be placed directly on a user's Desktop as a single portable self-service fix for wedged QuickBooks Online Electron sessions.
