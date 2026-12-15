@@ -102,26 +102,30 @@ function Get-FileVer {
     if ($raw -match '^(\d+(\.\d+){1,3})') { return @{ Raw = $raw; Ver = [version]$Matches[1] } }
     return @{ Raw = $raw; Ver = $null }
 }
+function Test-DotNetVersionPatched {
+    param([version]$Ver, [int]$Floor481 = 9366, [int]$Floor35 = 9192)
+    if (-not $Ver) { return $false }
+    switch ($true) {
+        ($Ver.Major -eq 2)                                               { return ($Ver.Revision -ge $Floor35) }
+        ($Ver.Major -eq 4 -and $Ver.Minor -eq 7)                         { return ($Ver.Build -ge 4152) }
+        ($Ver.Major -eq 4 -and $Ver.Minor -eq 8 -and $Ver.Build -lt 9000) { return ($Ver.Build -ge 4813) }
+        ($Ver.Major -eq 4 -and $Ver.Minor -eq 8 -and $Ver.Build -ge 9000) { return ($Ver.Build -ge $Floor481) }
+        default { return $false }
+    }
+}
 function Test-DotNet4Patched {
     param([string]$Path, [int]$Floor481 = 9366)
     if (-not (Test-Path $Path)) { return @{ Present = $false; Patched = $true; Version = "Not Installed" } }
     $fv = Get-FileVer $Path
-    $ver = $fv.Ver
-    if (-not $ver) { return @{ Present = $true; Patched = $false; Version = "Unparsable: $($fv.Raw)" } }
-    $ok = switch ($true) {
-        ($ver.Major -eq 4 -and $ver.Minor -eq 7)                       { $ver.Build -ge 4152 }
-        ($ver.Major -eq 4 -and $ver.Minor -eq 8 -and $ver.Build -lt 9000) { $ver.Build -ge 4813 }
-        ($ver.Major -eq 4 -and $ver.Minor -eq 8 -and $ver.Build -ge 9000) { $ver.Build -ge $Floor481 }
-        default { $false }
-    }
-    return @{ Present = $true; Patched = $ok; Version = $fv.Raw }
+    if (-not $fv.Ver) { return @{ Present = $true; Patched = $false; Version = "Unparsable: $($fv.Raw)" } }
+    return @{ Present = $true; Patched = (Test-DotNetVersionPatched -Ver $fv.Ver -Floor481 $Floor481); Version = $fv.Raw }
 }
 function Test-DotNet35Patched {
     param([string]$Path, [int]$FloorRevision)
     if (-not (Test-Path $Path)) { return @{ Present = $false; Patched = $true; Version = "Not Installed" } }
     $fv = Get-FileVer $Path
     if (-not $fv.Ver) { return @{ Present = $true; Patched = $false; Version = "Unparsable: $($fv.Raw)" } }
-    return @{ Present = $true; Patched = ($fv.Ver.Revision -ge $FloorRevision); Version = $fv.Raw }
+    return @{ Present = $true; Patched = (Test-DotNetVersionPatched -Ver $fv.Ver -Floor35 $FloorRevision); Version = $fv.Raw }
 }
 
 Write-Host "`n=== IIS Security Triage: $env:COMPUTERNAME (Lookback: ${LookbackHours}h) ===" -ForegroundColor Cyan
@@ -189,17 +193,37 @@ $dn35x86 = Test-DotNet35Patched $dnPaths.x86_35 -FloorRevision $dn35Floor
 $dn35Ver = "x64 $($dn35x64.Version) / x86 $($dn35x86.Version)"
 $dnModPostBoot  = [bool]($dnPaths.Values | Where-Object { (Test-Path $_) -and (Get-Item $_).LastWriteTimeUtc -gt $LastBootUTC })
 $dnWuPostBoot   = [bool]($wuPostBoot | Where-Object { $_ -match '\.NET Framework' })
-$nemPending     = $PendingReboot -and ($dnModPostBoot -or $dnWuPostBoot)
+
+# Prefer live w3wp.exe loaded System.Web(.ni).dll modules over pending-reboot heuristics so
+# future monthly .NET updates (e.g., Jan Patch Tuesday) don't false-flag an already-patched host.
+$liveW3wpChecked   = $false
+$liveW3wpUnpatched = [System.Collections.Generic.List[string]]::new()
+foreach ($wp in @(Get-Process -Name 'w3wp' -ErrorAction SilentlyContinue)) {
+    try {
+        foreach ($mod in @($wp.Modules | Where-Object { $_.ModuleName -match '(?i)^System\.Web(\.ni)?\.dll$' })) {
+            $liveW3wpChecked = $true
+            $mRaw = $mod.FileVersionInfo.ProductVersion
+            $mVer = if ($mRaw -match '^(\d+(\.\d+){1,3})') { [version]$Matches[1] } else { $null }
+            if (-not (Test-DotNetVersionPatched -Ver $mVer -Floor481 $dn481Floor -Floor35 $dn35Floor)) {
+                $liveW3wpUnpatched.Add("PID $($wp.Id): $mRaw")
+            }
+        }
+    } catch { }
+}
+
+$nemPending     = if ($liveW3wpChecked) { $liveW3wpUnpatched.Count -gt 0 } else { $PendingReboot -and ($dnModPostBoot -or $dnWuPostBoot) }
 $nemesiisActive = (-not $nemesiisNoFix) -and $dn4x64.Patched -and $dn4x86.Patched -and $dn35x64.Patched -and $dn35x86.Patched -and (-not $nemPending)
 
 if ($nemesiisNoFix) {
     Write-Host "[NO FIX]         NemesIIS        (OS build $osBuild - Server 2012/2012 R2 has no fix; isolate/migrate)" -ForegroundColor Red
     Add-Finding "CRITICAL" "NemesIIS-Patch" "OS build $osBuild has no NemesIIS fix available."
 } elseif ($nemesiisActive) {
-    Write-Host "[PATCHED]        NemesIIS        (x64: $($dn4x64.Version) | x86: $($dn4x86.Version) | 3.5: $dn35Ver)" -ForegroundColor Green
+    $liveNote = if ($liveW3wpChecked) { " | live w3wp verified" } else { "" }
+    Write-Host "[PATCHED]        NemesIIS        (x64: $($dn4x64.Version) | x86: $($dn4x86.Version) | 3.5: $dn35Ver$liveNote)" -ForegroundColor Green
 } elseif ($dn4x64.Patched -and $dn4x86.Patched -and $dn35x64.Patched -and $dn35x86.Patched -and $nemPending) {
-    Write-Host "[REBOOT REQ]     NemesIIS        (.NET updated after last boot; reboot required to activate in memory)" -ForegroundColor Yellow
-    Add-Finding "HIGH" "PendingReboot" "NemesIIS .NET update staged after last boot; reboot pending."
+    $pendDetail = if ($liveW3wpUnpatched.Count -gt 0) { "running w3wp still holds old System.Web ($($liveW3wpUnpatched -join ', '))" } else { ".NET updated after last boot; reboot required to activate in memory" }
+    Write-Host "[REBOOT REQ]     NemesIIS        ($pendDetail)" -ForegroundColor Yellow
+    Add-Finding "HIGH" "PendingReboot" "NemesIIS .NET update requires worker recycle/reboot ($pendDetail)."
 } else {
     Write-Host "[NOT PATCHED]    NemesIIS        (x64: $($dn4x64.Version) | x86: $($dn4x86.Version) | 3.5: $dn35Ver)" -ForegroundColor Red
     Add-Finding "CRITICAL" "NemesIIS-Patch" "Unpatched System.Web.dll (x64: $($dn4x64.Version), x86: $($dn4x86.Version), 3.5: $dn35Ver)"
@@ -345,7 +369,9 @@ foreach ($src in @(
         } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $ReconBins) {
             Add-Finding "HIGH" "$($src.Label)-IISChild" "[$ts] User: $user | Parent: $parent | Child: $child | Cmd: $cmd"
         } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $CompilerBins) {
-            Add-Finding "LOW" "$($src.Label)-IISCompile" "[$ts] Normal ASP.NET compile candidate (review if unexpected): $child | Cmd: $cmd"
+            $cSev = if ($cmd -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Temp\\|\\Public\\') { "HIGH" } else { "LOW" }
+            $cTag = if ($cSev -eq "HIGH") { "Suspicious ASP.NET compile" } else { "Normal ASP.NET compile candidate (review if unexpected)" }
+            Add-Finding $cSev "$($src.Label)-IISCompile" "[$ts] ${cTag}: $child | Cmd: $cmd"
         }
     }
 }
