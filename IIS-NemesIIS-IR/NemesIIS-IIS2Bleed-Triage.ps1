@@ -29,6 +29,10 @@
     Root folder of IIS W3C logs. Default: C:\inetpub\logs\LogFiles
 .PARAMETER FlushIISLogs
     Opt-in: runs 'netsh http flush logbuffer' before reading IIS logs.
+.PARAMETER ExcludeUserSID
+    Optional user SID(s) whose PowerShell 4104 matches are downgraded from HIGH to INFO
+    (still recorded for auditability, without triggering exit code 1). Useful when
+    re-running triage after your own interactive hunting session.
 .PARAMETER AlertOnAll
     Return exit code 1 on MEDIUM/LOW/INFO findings in addition to CRITICAL/HIGH.
 .PARAMETER PauseOnExit
@@ -38,12 +42,15 @@
     .\NemesIIS-IIS2Bleed-Triage.ps1
 .EXAMPLE
     .\NemesIIS-IIS2Bleed-Triage.ps1 -LookbackHours 168 -FlushIISLogs
+.EXAMPLE
+    .\NemesIIS-IIS2Bleed-Triage.ps1 -ExcludeUserSID 'S-1-5-21-0000000000-0000000000-0000000000-1001'
 #>
 # NEMESIIS-TRIAGE-SELF-EXCLUDE
 [CmdletBinding()]
 param(
     [int]$LookbackHours = 72,
     [string]$IISLogPath = "C:\inetpub\logs\LogFiles",
+    [string[]]$ExcludeUserSID = @(),
     [switch]$FlushIISLogs,
     [switch]$AlertOnAll,
     [switch]$PauseOnExit
@@ -379,8 +386,13 @@ foreach ($src in @(
 # -------------------------------------------------------------------------
 # 4. PowerShell Script Block Logging (Event ID 4104, multi-part self-exclude)
 # -------------------------------------------------------------------------
-$SelfMarker = 'NEMESIIS-TRIAGE-SELF-EXCLUDE'
-$SelfNames  = '(?i)(NemesIIS-IIS2Bleed-Triage|Post-Compromise-Sweep)\.ps1$'
+$SelfMarker     = 'NEMESIIS-TRIAGE-SELF-EXCLUDE'
+$SelfNames      = '(?i)(NemesIIS-IIS2Bleed-Triage|Post-Compromise-Sweep)\.ps1$'
+$ExcludedSidSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($sid in @($ExcludeUserSID | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) { [void]$ExcludedSidSet.Add($sid.Trim()) }
+$HuntingCmdRe   = '(?i)\b(Get-WinEvent|Select-String|Get-ChildItem|Get-ItemProperty)\b'
+$OffensiveCmdRe = '(?i)\b(Invoke-Expression|iex|DownloadString|DownloadFile|Add-MpPreference|Set-MpPreference|New-LocalUser|Add-LocalGroupMember|vssadmin|ntdsutil|comsvcs|MiniDump|procdump|sekurlsa|mimikatz|certutil\s+.*-urlcache)\b'
+
 $sbEvents   = @(Get-SafeWinEvent -LogName 'Microsoft-Windows-PowerShell/Operational' -Id 4104 -StartTime $Cutoff)
 $selfIds    = @{}
 foreach ($ev in $sbEvents) {
@@ -396,9 +408,14 @@ foreach ($ev in $sbEvents) {
     if ($selfIds.ContainsKey([string]$ev.Properties[3].Value)) { continue }
     $block = [string]$ev.Properties[2].Value
     if ($block -match $ReconCmdRegex) {
+        $evSid = [string]$ev.UserId
+        $isExcludedSid = $evSid -and $ExcludedSidSet.Contains($evSid)
+        $isHuntingQuery = ($block -match $HuntingCmdRe) -and ($block -notmatch $OffensiveCmdRe)
+        $sev = if ($isExcludedSid) { "INFO" } elseif ($isHuntingQuery) { "LOW" } else { "HIGH" }
+        $tag = if ($isExcludedSid) { " [excluded SID]" } elseif ($isHuntingQuery) { " [hunting query]" } else { "" }
         $snippet = ($block -replace '\s+', ' ')
         if ($snippet.Length -gt 180) { $snippet = $snippet.Substring(0, 180) + "..." }
-        Add-Finding "HIGH" "PS-ScriptBlock" ("[{0}] UserSID: {1} | {2}" -f (FmtTime $ev.TimeCreated), $ev.UserId, $snippet)
+        Add-Finding $sev "PS-ScriptBlock" ("[{0}] UserSID: {1}{2} | {3}" -f (FmtTime $ev.TimeCreated), $evSid, $tag, $snippet)
     }
 }
 

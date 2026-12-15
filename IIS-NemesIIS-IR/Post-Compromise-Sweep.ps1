@@ -36,6 +36,9 @@
 .PARAMETER TrustedRemoteTools
     Substrings identifying authorized remote-access tools (e.g. relay host or 16-char thumbprint).
     All detected tools are still saved to remote_access_tools.csv with Trusted=$true/$false.
+.PARAMETER ExcludeUserSID
+    Optional user SID(s) whose PowerShell 4104 matches are downgraded from HIGH to INFO
+    (still saved to ps_scriptblocks_4104.csv and FLAGS.csv for auditability).
 .PARAMETER MaxFailedLogons
     Cap for the raw 4625 sample (includes nonexistent users 0xc0000064). Default: 50000 (0 skips sample).
     All non-0xc0000064 failures across the full window are ALWAYS queried uncapped via server-side XPath.
@@ -67,6 +70,7 @@ param(
     [string[]]$ExpectedPaths      = @('/RDWeb', '/Rpc', '/RpcWithCert', '/remoteDesktopGateway'),
     [string[]]$ExcludePaths       = @(),
     [string[]]$TrustedRemoteTools = @(),
+    [string[]]$ExcludeUserSID     = @(),
     [int]$MaxFailedLogons         = 50000,
     [switch]$FlushIISLogs,
     [switch]$IncludePSHistory,
@@ -88,6 +92,8 @@ $TrustedRemoteTools = @($TrustedRemoteTools | Where-Object { -not [string]::IsNu
 
 $AttackerSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($aip in $AttackerIPs) { [void]$AttackerSet.Add($aip) }
+$ExcludedSidSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($esid in @($ExcludeUserSID | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) { [void]$ExcludedSidSet.Add($esid.Trim()) }
 
 $StartUTC   = [datetime]::SpecifyKind($StartUTC, 'Utc')
 $EndUTC     = [datetime]::SpecifyKind($EndUTC, 'Utc')
@@ -1144,9 +1150,15 @@ $sb = @(foreach ($ev in $sbRaw) {
     [pscustomobject]@{ TimeUTC = $ev.TimeCreated.ToUniversalTime(); UserSid = "$($ev.UserId)"; User = (SidName $ev.UserId); ScriptPath = $ev.Properties[4].Value; Text = (Short ([string]$ev.Properties[2].Value) 1000) }
 })
 Save $sb 'ps_scriptblocks_4104'
+$HuntingCmdRe   = '(?i)\b(Get-WinEvent|Select-String|Get-ChildItem|Get-ItemProperty)\b'
+$OffensiveCmdRe = '(?i)\b(Invoke-Expression|iex|DownloadString|DownloadFile|Add-MpPreference|Set-MpPreference|New-LocalUser|Add-LocalGroupMember|vssadmin|ntdsutil|comsvcs|MiniDump|procdump|sekurlsa|mimikatz|certutil\s+.*-urlcache)\b'
 foreach ($b in ($sb | Where-Object { $_.Text -match $ReconCmd })) {
-    $isMe = ($b.UserSid -eq $MeSid)
-    Flag $(if ($isMe) { 'INFO' } else { 'HIGH' }) 'PS-ScriptBlock' ("{0} {1}{2}: {3}" -f (FmtTime $b.TimeUTC), $b.User, $(if ($isMe) { ' [current user]' } else { '' }), (Short $b.Text 140))
+    $isMe           = ($b.UserSid -eq $MeSid)
+    $isExcludedSid  = $b.UserSid -and $ExcludedSidSet.Contains($b.UserSid)
+    $isHuntingQuery = ($b.Text -match $HuntingCmdRe) -and ($b.Text -notmatch $OffensiveCmdRe)
+    $sev = if ($isMe -or $isExcludedSid) { 'INFO' } elseif ($isHuntingQuery) { 'LOW' } else { 'HIGH' }
+    $tag = if ($isMe) { ' [current user]' } elseif ($isExcludedSid) { ' [excluded SID]' } elseif ($isHuntingQuery) { ' [hunting query]' } else { '' }
+    Flag $sev 'PS-ScriptBlock' ("{0} {1}{2}: {3}" -f (FmtTime $b.TimeUTC), $b.User, $tag, (Short $b.Text 140))
 }
 
 $ps400 = Get-Ev @{ LogName = 'Windows PowerShell'; Id = 400 } | ForEach-Object {

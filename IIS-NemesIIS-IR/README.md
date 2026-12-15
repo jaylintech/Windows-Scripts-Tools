@@ -28,6 +28,9 @@ Designed for rapid multi-host triage and RMM execution with clean exit codes (`0
 
 # 7-day lookback with HTTP.sys log buffer flush
 .\NemesIIS-IIS2Bleed-Triage.ps1 -LookbackHours 168 -FlushIISLogs
+
+# Downgrade verified admin/support SID's 4104 hunting blocks to INFO (still logged for auditability)
+.\NemesIIS-IIS2Bleed-Triage.ps1 -ExcludeUserSID 'S-1-5-21-0000000000-0000000000-0000000000-1001'
 ```
 
 ---
