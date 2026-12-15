@@ -369,7 +369,7 @@ foreach ($src in @(
         } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $ReconBins) {
             Add-Finding "HIGH" "$($src.Label)-IISChild" "[$ts] User: $user | Parent: $parent | Child: $child | Cmd: $cmd"
         } elseif (($parent -match '(?i)\\w3wp\.exe$' -or $user -match $IISIdentities) -and $child -match $CompilerBins) {
-            $cSev = if ($cmd -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Temp\\|\\Public\\') { "HIGH" } else { "LOW" }
+            $cSev = if ($cmd -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Public\\') { "HIGH" } else { "LOW" }
             $cTag = if ($cSev -eq "HIGH") { "Suspicious ASP.NET compile" } else { "Normal ASP.NET compile candidate (review if unexpected)" }
             Add-Finding $cSev "$($src.Label)-IISCompile" "[$ts] ${cTag}: $child | Cmd: $cmd"
         }

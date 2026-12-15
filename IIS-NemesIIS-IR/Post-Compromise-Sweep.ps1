@@ -569,7 +569,7 @@ foreach ($p in $procRows) {
     $t = FmtTime $p.TimeUTC
     if ($p.Parent -match '(?i)\\w3wp\.exe$') {
         if ($p.Image -match '(?i)\\(csc|vbc|cvtres)\.exe$') {
-            $cSev = if ($p.CommandLine -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Temp\\|\\Public\\') { 'HIGH' } else { 'LOW' }
+            $cSev = if ($p.CommandLine -match '(?i)WinSxS|aspnet_webadmin|DeviceHealth|\\Public\\') { 'HIGH' } else { 'LOW' }
             Flag $cSev 'w3wp-Compile' ("{0} w3wp compiled code: {1} {2}" -f $t, (Split-Path $p.Image -Leaf), (Short $p.CommandLine 120))
         } else {
             Flag 'CRITICAL' 'w3wp-Child' ("{0} w3wp spawned {1}: {2}" -f $t, $p.Image, (Short $p.CommandLine 160))
